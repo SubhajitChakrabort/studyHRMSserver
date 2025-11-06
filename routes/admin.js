@@ -195,6 +195,7 @@ router.get('/document/:userId', adminAuth, async (req, res) => {
   }
 });
 
+
 // Stream user document with proper headers for inline PDF viewing
 router.get('/document/stream/:userId', adminAuth, async (req, res) => {
   try {

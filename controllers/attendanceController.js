@@ -14,7 +14,7 @@ exports.markAttendance = async (req, res) => {
         }
 
         // Verify token and get user ID
-        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your_jwt_secret');
+        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'CITMCA2026MINORPROJECT');
         const userId = decoded.user.id;
         
         // Find user first, then find student by userId
@@ -58,6 +58,10 @@ exports.markAttendance = async (req, res) => {
                 }
                 
                 await attendance.save();
+                
+                // Update student's attendance stats
+                await updateStudentAttendanceStats(student._id);
+                
                 return res.json({ success: true, attendance });
             }
             return res.status(400).json({ success: false, message: 'Attendance already marked for today' });
@@ -96,28 +100,100 @@ exports.markAttendance = async (req, res) => {
 
             await attendance.save();
             
+            // Update student's attendance stats
+            const updatedStats = await updateStudentAttendanceStats(student._id);
+            
             // Update last activity timestamp in the token
             const newToken = jwt.sign(
                 { 
                     user: {
                         id: user._id,
                         role: user.role,
-                        lastActivity: Date.now()
+                        lastActivity: Date.now(),
+                        attendancePercentage: updatedStats.attendancePercentage,
+                        presentDays: updatedStats.presentDays,
+                        totalDays: updatedStats.totalDays
                     }
                 },
-                process.env.JWT_SECRET || 'your_jwt_secret',
+                process.env.JWT_SECRET || 'CITMCA2026MINORPROJECT',
                 { expiresIn: '8h' }
             );
             
             res.header('x-auth-token', newToken).json({ 
                 success: true, 
                 attendance,
+                stats: updatedStats,
                 token: newToken
             });
         }
     } catch (err) {
         console.error(err.message);
         res.status(500).send('Server Error');
+    }
+};
+
+// Helper function to update student attendance stats
+const updateStudentAttendanceStats = async (studentId) => {
+    try {
+        // Calculate attendance statistics from Attendance collection
+        const stats = await Attendance.aggregate([
+            {
+                $match: { student: studentId }
+            },
+            {
+                $group: {
+                    _id: null,
+                    totalDays: { $sum: 1 },
+                    presentDays: {
+                        $sum: {
+                            $cond: [{ $in: ['$status', ['present', 'late']] }, 1, 0]
+                        }
+                    },
+                    lateDays: {
+                        $sum: {
+                            $cond: [{ $eq: ['$status', 'late'] }, 1, 0]
+                        }
+                    },
+                    halfDays: {
+                        $sum: {
+                            $cond: [{ $eq: ['$status', 'half-day'] }, 1, 0]
+                        }
+                    }
+                }
+            }
+        ]);
+
+        const statsData = stats[0] || { 
+            totalDays: 0, 
+            presentDays: 0, 
+            lateDays: 0, 
+            halfDays: 0 
+        };
+
+        // Calculate attendance percentage
+        // Count half-days as 0.5 and present/late as 1
+        const totalPresentDays = statsData.presentDays + (statsData.halfDays * 0.5);
+        const attendancePercentage = statsData.totalDays > 0 
+            ? Math.round((totalPresentDays / statsData.totalDays) * 100) 
+            : 0;
+
+        // Update the Student model with calculated stats
+        await Student.findByIdAndUpdate(studentId, {
+            presentDays: Math.round(totalPresentDays), // Round to nearest whole number
+            totalDays: statsData.totalDays,
+            attendancePercentage: attendancePercentage
+        });
+
+        return {
+            totalDays: statsData.totalDays,
+            presentDays: Math.round(totalPresentDays),
+            lateDays: statsData.lateDays,
+            halfDays: statsData.halfDays,
+            attendancePercentage: attendancePercentage
+        };
+    } catch (error) {
+        console.error('Error updating student attendance stats:', error);
+        throw error;
     }
 };
 
@@ -146,28 +222,110 @@ exports.getAttendance = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Student not found' });
         }
 
-        // Build query
-        const query = { student: student._id };
-        
-        if (startDate && endDate) {
-            const start = new Date(startDate);
+        // Build date range query
+        const dateQuery = {};
+        if (startDate) {
+            dateQuery.$gte = new Date(startDate);
+        }
+        if (endDate) {
             const end = new Date(endDate);
-            end.setHours(23, 59, 59, 999); // End of the day
-            
-            query.date = {
-                $gte: start,
-                $lte: end
-            };
+            end.setHours(23, 59, 59, 999);
+            dateQuery.$lte = end;
         }
 
-        const attendance = await Attendance.find(query)
-            .sort({ date: -1 })
-            .populate('student', ['name', 'universityRollNo']);
+        // Get all attendance records for the student
+        const attendance = await Attendance.aggregate([
+            {
+                $match: {
+                    student: student._id,
+                    ...(Object.keys(dateQuery).length > 0 && { date: dateQuery })
+                }
+            },
+            {
+                $lookup: {
+                    from: 'students',
+                    localField: 'student',
+                    foreignField: '_id',
+                    as: 'studentInfo'
+                }
+            },
+            { $unwind: '$studentInfo' },
+            {
+                $project: {
+                    _id: 1,
+                    date: 1,
+                    checkIn: 1,
+                    checkOut: 1,
+                    status: 1,
+                    retinaVerified: 1,
+                    studentName: '$studentInfo.name',
+                    universityRollNo: '$studentInfo.universityRollNo',
+                    department: '$studentInfo.department',
+                    batchYear: '$studentInfo.batchYear'
+                }
+            },
+            { $sort: { date: -1 } }
+        ]);
 
-        res.json({ success: true, attendance });
+        // Calculate attendance statistics
+        const stats = await Attendance.aggregate([
+            {
+                $match: { student: student._id }
+            },
+            {
+                $group: {
+                    _id: null,
+                    totalDays: { $sum: 1 },
+                    presentDays: {
+                        $sum: {
+                            $cond: [{ $in: ['$status', ['present', 'late']] }, 1, 0]
+                        }
+                    },
+                    lateDays: {
+                        $sum: {
+                            $cond: [{ $eq: ['$status', 'late'] }, 1, 0]
+                        }
+                    },
+                    halfDays: {
+                        $sum: {
+                            $cond: [{ $eq: ['$status', 'half-day'] }, 1, 0]
+                        }
+                    }
+                }
+            }
+        ]);
+
+        const statsData = stats[0] || { 
+            totalDays: 0, 
+            presentDays: 0, 
+            lateDays: 0, 
+            halfDays: 0 
+        };
+
+        // Calculate attendance percentage
+        const totalPresent = statsData.presentDays + (statsData.halfDays * 0.5);
+        const attendancePercentage = statsData.totalDays > 0 
+            ? Math.round((totalPresent / statsData.totalDays) * 100) 
+            : 0;
+
+        res.json({ 
+            success: true, 
+            attendance,
+            stats: {
+                totalDays: statsData.totalDays,
+                presentDays: Math.round(totalPresent),
+                lateDays: statsData.lateDays,
+                halfDays: statsData.halfDays,
+                attendancePercentage
+            }
+        });
     } catch (err) {
-        console.error(err.message);
-        res.status(500).send('Server Error');
+        console.error('Error in getAttendance:', err);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Server Error',
+            error: process.env.NODE_ENV === 'development' ? err.message : undefined
+        });
     }
 };
 
@@ -181,7 +339,7 @@ exports.getAllAttendance = async (req, res) => {
             return res.status(401).json({ success: false, message: 'No token, authorization denied' });
         }
 
-        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your_jwt_secret');
+        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'CITMCA2026MINORPROJECT');
         if (decoded.user.role !== 'admin') {
             return res.status(403).json({ success: false, message: 'Not authorized' });
         }
@@ -214,12 +372,51 @@ exports.getAllAttendance = async (req, res) => {
         }
         
         attendance = await Attendance.find(query)
-            .populate('student', ['name', 'universityRollNo', 'department', 'batchYear'])
+            .populate('student', ['name', 'universityRollNo', 'department', 'batchYear', 'presentDays', 'totalDays', 'attendancePercentage'])
             .sort({ date: -1 });
 
         res.json({ success: true, attendance });
     } catch (err) {
         console.error(err.message);
         res.status(500).send('Server Error');
+    }
+};
+
+// New function to sync all student attendance stats (useful for migration)
+exports.syncAllStudentStats = async (req, res) => {
+    try {
+        // Verify admin role
+        const token = req.header('x-auth-token');
+        if (!token) {
+            return res.status(401).json({ success: false, message: 'No token, authorization denied' });
+        }
+
+        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'CITMCA2026MINORPROJECT');
+        if (decoded.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Not authorized' });
+        }
+
+        const students = await Student.find({});
+        let updatedCount = 0;
+
+        for (const student of students) {
+            try {
+                await updateStudentAttendanceStats(student._id);
+                updatedCount++;
+            } catch (error) {
+                console.error(`Error updating stats for student ${student.userId}:`, error);
+            }
+        }
+
+        res.json({ 
+            success: true, 
+            message: `Successfully updated attendance stats for ${updatedCount} students` 
+        });
+    } catch (err) {
+        console.error('Error in syncAllStudentStats:', err);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Server Error' 
+        });
     }
 };
